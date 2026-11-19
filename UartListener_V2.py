@@ -205,6 +205,8 @@ def load_settings() -> dict:
         "error_word": "error",
         "firmware_path": "",
         "auto_apply": True,
+        # Автоматично ставити RDP=0xBB (рівень 1) після успішної прошивки
+        "auto_protect_bb": False,
         # Лічильник успішно прошитих плат (через STM32 програматор)
         "flash_count": 0,
         # Тема інтерфейсу: "light" або "dark"
@@ -269,6 +271,7 @@ class SerialWorker:
                     parity=serial.PARITY_NONE,
                     stopbits=serial.STOPBITS_ONE,
                     timeout=0.1,  # Non-blocking read
+                    write_timeout=0.5,  # Не блокувати UI назавжди на write/flush
                 )
                 # Clear any pending data
                 self.ser.reset_input_buffer()
@@ -287,11 +290,21 @@ class SerialWorker:
         self.event_q.put(("status", f"✓ Connected to {port} @ {baud} baud"))
         self.event_q.put(("connected", True))
 
-    def disconnect(self):
+    def get_connection_info(self) -> tuple[str, int] | None:
+        """Поточний port/baud, якщо UART відкритий."""
+        with self._ser_lock:
+            if self.ser and self.ser.is_open:
+                try:
+                    return (str(self.ser.port), int(self.ser.baudrate))
+                except Exception:
+                    return None
+        return None
+
+    def disconnect(self, join_timeout: float = 2.0, notify: bool = True):
         """Disconnect from serial port"""
         self.stop_evt.set()
         if self.thread and self.thread.is_alive() and threading.current_thread() is not self.thread:
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=max(0.0, float(join_timeout)))
 
         with self._ser_lock:
             if self.ser:
@@ -300,8 +313,10 @@ class SerialWorker:
                 except Exception:
                     pass
             self.ser = None
-        self.event_q.put(("status", "Disconnected"))
-        self.event_q.put(("connected", False))
+        self.thread = None
+        if notify:
+            self.event_q.put(("status", "Disconnected"))
+            self.event_q.put(("connected", False))
 
     def _handle_link_lost(self, reason: str):
         """
@@ -330,8 +345,11 @@ class SerialWorker:
                     self.event_q.put(("status", "⚠ Not connected"))
                     return False
                 self.ser.write(data)
-                self.ser.flush()
+                # Без flush(): на Windows flush може зависати, коли MCU у reset / COM «ломається».
             return True
+        except serial.SerialTimeoutException as e:
+            self.event_q.put(("status", f"⚠ Send timeout: {e}"))
+            return False
         except serial.SerialException as e:
             self.event_q.put(("status", f"⚠ Send failed: {e}"))
             self._handle_link_lost(str(e))
@@ -350,13 +368,16 @@ class SerialWorker:
         buffer = bytearray()
 
         while not self.stop_evt.is_set():
+            chunk = b""
             try:
+                # Мінімальний час під lock: лише in_waiting + read.
+                # Довгі зависання драйвера COM під час SWD-reset не повинні тримати UI.
                 with self._ser_lock:
                     ser = self.ser
-                    if ser and ser.is_open and ser.in_waiting > 0:
-                        chunk = ser.read(min(256, ser.in_waiting))
-                    else:
-                        chunk = b""
+                    if ser and ser.is_open:
+                        waiting = ser.in_waiting
+                        if waiting > 0:
+                            chunk = ser.read(min(256, waiting))
             except serial.SerialException as e:
                 self.event_q.put(("status", f"⚠ Read error: {e}"))
                 self._handle_link_lost(str(e))
@@ -442,7 +463,7 @@ class SettingsWindow(tk.Toplevel):
         self.settings_dict = settings_dict
         self.apply_callback = apply_callback
         
-        self.title("⚙️ Налаштування")
+        self.title("Налаштування")
         self.geometry("480x240")
         self.resizable(False, False)
         self.transient(parent)
@@ -575,6 +596,9 @@ class App(tk.Tk):
         self.prog_running = False
         self._erase_chain_active = False  # для послідовних кроків erase (RDP=0 → mass erase)
         self._reflash_chain_active = False  # для ланцюжка reflash (RDP=0 -> erase -> flash)
+        # Якщо UART був відкритий перед програмуванням — запам'ятовуємо (port, baud) для авто-повернення
+        self._uart_resume_info: tuple[str, int] | None = None
+        self._flash_arm = False
         # Лічильник прошитих плат (STM32 через програматор)
         self.flash_count = int(self.settings.get("flash_count", 0) or 0)
         self.flash_count_var = tk.IntVar(value=self.flash_count)
@@ -626,7 +650,8 @@ class App(tk.Tk):
         self.port_combo = ttk.Combobox(top, textvariable=self.port_var, width=port_w, state="readonly")
         self.port_combo.grid(row=0, column=1, padx=4, sticky="we")
 
-        self.btn_refresh = ttk.Button(top, text="🔄", command=self._refresh_ports, width=3)
+        # Без emoji: на Windows завантаження emoji-шрифтів сильно гальмує старт UI
+        self.btn_refresh = ttk.Button(top, text="Upd", command=self._refresh_ports, width=4)
         self.btn_refresh.grid(row=0, column=2, padx=2)
 
         ttk.Label(top, text="Baud:", font=("Arial", 9)).grid(row=0, column=3, sticky="w", padx=(8, 0))
@@ -635,7 +660,7 @@ class App(tk.Tk):
                                        values=[str(b) for b in VALID_BAUD_RATES])
         self.baud_combo.grid(row=0, column=4, padx=4, sticky="w")
 
-        self.btn_connect = ttk.Button(top, text="🔌 Connect", command=self._connect)
+        self.btn_connect = ttk.Button(top, text="Connect", command=self._connect)
         self.btn_connect.grid(row=0, column=5, padx=(8, 4))
 
         self.btn_disconnect = ttk.Button(top, text="Disconnect", command=self._disconnect, state="disabled")
@@ -643,7 +668,7 @@ class App(tk.Tk):
 
         ctrl_row = 1 if compact else 0
         ctrl_col = 0 if compact else 7
-        self.btn_settings = ttk.Button(top, text="⚙️", command=self._open_settings, width=3)
+        self.btn_settings = ttk.Button(top, text="Cfg", command=self._open_settings, width=4)
         self.btn_settings.grid(row=ctrl_row, column=ctrl_col, padx=(0 if compact else 8, 0), pady=(4 if compact else 0, 0))
 
         # Вибір теми оформлення (випадаючий список)
@@ -737,10 +762,10 @@ class App(tk.Tk):
         self.send_entry.bind("<Return>", lambda e: self._send_manual())
         self.send_entry.bind("<Control-Return>", lambda e: self._send_manual())
 
-        self.btn_send = ttk.Button(bottom, text="📤 Send", command=self._send_manual)
+        self.btn_send = ttk.Button(bottom, text="Send", command=self._send_manual)
         self.btn_send.pack(side=tk.LEFT, padx=6)
 
-        self.btn_clear = ttk.Button(bottom, text="🗑️ Clear", command=self._clear_log)
+        self.btn_clear = ttk.Button(bottom, text="Clear", command=self._clear_log)
         self.btn_clear.pack(side=tk.LEFT, padx=6)
 
         self.btn_reload_uart = ttk.Button(bottom, text="Reload", command=lambda: self._send_quick_uart("Reload"))
@@ -918,7 +943,7 @@ class App(tk.Tk):
         self.prog_stlink_combo.grid(row=0, column=1, sticky="we", padx=(0, 4))
         # Значення для підключення: вибраний SN або index (заповнюється при оновленні)
         self._stlink_choice_to_conn = {"— (авто)": None}
-        ttk.Button(conn_frame, text="🔄", command=self._refresh_stlink_serial, width=3 if compact else 10).grid(
+        ttk.Button(conn_frame, text="Upd", command=self._refresh_stlink_serial, width=4 if compact else 10).grid(
             row=0, column=2, sticky="w", padx=(0, 6)
         )
         iface_row = 1 if compact else 0
@@ -981,17 +1006,28 @@ class App(tk.Tk):
         self.rdp_combo.grid(row=0, column=2, sticky="w", padx=(0, 6))
         rdp_btn_row = 1 if compact else 0
         rdp_btn_col = 0 if compact else 3
-        self.btn_read_info = ttk.Button(prot_frame, text="🔍 Зчитати", command=self._read_stm32_info)
+        self.btn_read_info = ttk.Button(prot_frame, text="Зчитати", command=self._read_stm32_info)
         self.btn_read_info.grid(row=rdp_btn_row, column=rdp_btn_col, sticky="w", padx=(0, 6), pady=(4 if compact else 0, 0))
-        self.btn_apply_rdp = ttk.Button(prot_frame, text="✓ Застосувати", command=self._apply_rdp_protection)
+        self.btn_apply_rdp = ttk.Button(prot_frame, text="Застосувати", command=self._apply_rdp_protection)
         self.btn_apply_rdp.grid(row=rdp_btn_row, column=rdp_btn_col + 1, sticky="w", pady=(4 if compact else 0, 0))
 
         # Actions (прошивання) & статус
         action_frame = ttk.Frame(parent, padding=(0, 2, 0, 0))
         action_frame.pack(side=tk.TOP, fill=tk.X)
 
-        self.btn_flash = ttk.Button(action_frame, text="⚡ Прошити STM32", command=self._flash_stm32)
+        self.btn_flash = ttk.Button(action_frame, text="Прошити STM32", command=self._flash_stm32)
         self.btn_flash.pack(side=tk.LEFT)
+
+        self.auto_protect_bb_var = tk.BooleanVar(
+            value=bool(self.settings.get("auto_protect_bb", False))
+        )
+        self.chk_auto_protect_bb = ttk.Checkbutton(
+            action_frame,
+            text="Захист BB після прошивки" if not compact else "BB після flash",
+            variable=self.auto_protect_bb_var,
+            command=self._on_auto_protect_bb_toggle,
+        )
+        self.chk_auto_protect_bb.pack(side=tk.LEFT, padx=(8, 0))
 
         self.prog_status_var = tk.StringVar(value="Готово.")
         ttk.Label(action_frame, textvariable=self.prog_status_var, font=("Arial", 8), foreground="gray").pack(
@@ -1031,13 +1067,13 @@ class App(tk.Tk):
         danger_frame.pack(side=tk.TOP, fill=tk.X)
         self.btn_erase = ttk.Button(
             danger_frame,
-            text="🗑 Erase" if compact else "🗑 Erase memory (RDP=0 + повне стирання)",
+            text="Erase" if compact else "Erase memory (RDP=0 + повне стирання)",
             command=self._erase_stm32_memory,
         )
         self.btn_erase.pack(side=tk.LEFT)
         self.btn_reflash = ttk.Button(
             danger_frame,
-            text="🔁 Reflash" if compact else "🔁 Reflash (зняти захист -> erase -> прошити)",
+            text="Reflash" if compact else "Reflash (зняти захист -> erase -> прошити)",
             command=self._reflash_stm32_memory,
         )
         self.btn_reflash.pack(side=tk.LEFT, padx=(6, 0))
@@ -1174,6 +1210,37 @@ class App(tk.Tk):
         self.prog_text.insert(tk.END, text + "\n")
         self.prog_text.see(tk.END)
 
+    def _pause_uart_for_programmer(self):
+        """
+        Тимчасово закрити pyserial на час STM32CubeProgrammer.
+        Інакше під час SWD-reset COM може зависати, а для flash через UART
+        порт має бути вільним для CLI.
+        """
+        if self._uart_resume_info is not None:
+            return
+        info = self.worker.get_connection_info()
+        if not info:
+            return
+        self._uart_resume_info = info
+        self._log(
+            f"UART: тимчасово відключено на час програмування ({info[0]} @ {info[1]}).",
+            tag="status",
+        )
+        # Короткий join — не тримати UI на 2 секунди, якщо RX-потік залип.
+        self.worker.disconnect(join_timeout=0.35, notify=False)
+        self.btn_connect.configure(state="disabled")
+        self.btn_disconnect.configure(state="disabled")
+
+    def _resume_uart_after_programmer(self):
+        """Повернути UART після завершення ланцюжка програмування."""
+        info = self._uart_resume_info
+        self._uart_resume_info = None
+        if not info:
+            return
+        port, baud = info
+        self._log(f"UART: відновлення підключення ({port} @ {baud})...", tag="status")
+        self.worker.connect(port, baud)
+
     def _run_programmer_cli(self, args: list[str], purpose: str, ignore_busy: bool = False):
         """Run STM32_Programmer_CLI in a background thread and stream logs.
         ignore_busy: дозволяє запускати внутрішні послідовні кроки (наприклад, erase step2),
@@ -1186,6 +1253,9 @@ class App(tk.Tk):
             messagebox.showwarning("Програматор зайнятий", "Операція програмування вже виконується.")
             return
 
+        # Safe вже має бути надіслано ДО цього виклику (див. _flash_stm32).
+        self._pause_uart_for_programmer()
+
         self.prog_running = True
         self.prog_status_var.set(f"{purpose}...")
         self.btn_flash.configure(state="disabled")
@@ -1193,6 +1263,8 @@ class App(tk.Tk):
         self.btn_reflash.configure(state="disabled")
         self.btn_read_info.configure(state="disabled")
         self.btn_apply_rdp.configure(state="disabled")
+        if hasattr(self, "chk_auto_protect_bb"):
+            self.chk_auto_protect_bb.configure(state="disabled")
 
         def worker():
             cmd = [self.stm32_cli_path] + args
@@ -1336,8 +1408,37 @@ class App(tk.Tk):
         args = conn_args + ["-ob", f"RDP={rdp_value}", "-ob", "displ", "-rst"]
         self._run_programmer_cli(args, purpose="Встановлення захисту RDP")
 
+    def _on_auto_protect_bb_toggle(self):
+        """Зберегти стан галочки авто-захисту BB."""
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+
+    def _start_auto_bb_after_flash(self) -> bool:
+        """Запустити RDP=0xBB після успішної прошивки. True — крок стартував."""
+        if not hasattr(self, "auto_protect_bb_var") or not self.auto_protect_bb_var.get():
+            return False
+        conn_args = self._build_cli_connection_args()
+        if not conn_args:
+            self._log(
+                "AUTO-BB: галочка увімкнена, але не вдалося зібрати параметри підключення програматора.",
+                tag="err",
+            )
+            return False
+        args = conn_args + ["-ob", "RDP=0xBB", "-ob", "displ", "-rst"]
+        self._run_programmer_cli(
+            args,
+            purpose="Авто захист BB після прошивки",
+            ignore_busy=True,
+        )
+        return True
+
     def _flash_stm32(self):
         """Flash firmware to STM32 using CLI."""
+        if self.prog_running or getattr(self, "_flash_arm", False):
+            return
+
         fw_path = self.fw_path_var.get().strip()
         if not fw_path:
             messagebox.showerror("Помилка", "Будь ласка, оберіть файл прошивки.")
@@ -1354,13 +1455,17 @@ class App(tk.Tk):
         # Це дозволяє зробити максимум +1 або -1 для однієї прошивки.
         self._board_count_state = "none"
 
-        # Перед прошивкою надсилаємо Safe в UART і чекаємо 3мс.
+        # Перед прошивкою надсилаємо Safe в UART (коротко), далі UART буде
+        # тимчасово закритий у _run_programmer_cli, щоб не зависати на reset.
+        self._flash_arm = True
         self._send_safe_before_flash()
-        time.sleep(0.003)
-
-        # 0x08000000 — стандартна адреса початку флешу для STM32
         args = conn_args + ["-w", fw_path, "0x08000000", "-v", "-rst"]
-        self._run_programmer_cli(args, purpose="Прошивання STM32")
+
+        def _start_flash():
+            self._flash_arm = False
+            self._run_programmer_cli(args, purpose="Прошивання STM32")
+
+        self.after(3, _start_flash)
 
     def _send_safe_before_flash(self):
         """Надіслати Safe у UART перед стартом прошивки (якщо UART підключений)."""
@@ -1515,6 +1620,8 @@ class App(tk.Tk):
         self.port_var.set(saved_port)
         self.baud_var.set(self.settings.get("baud", "9600"))
         self.fw_path_var.set(self.settings.get("firmware_path", ""))
+        if hasattr(self, "auto_protect_bb_var"):
+            self.auto_protect_bb_var.set(bool(self.settings.get("auto_protect_bb", False)))
         
         # Load settings into variables
         self.le_var.set(self.settings.get("line_ending", "CRLF (\\r\\n)"))
@@ -1544,6 +1651,7 @@ class App(tk.Tk):
             "error_word": self.error_var.get(),
             "firmware_path": self.fw_path_var.get().strip() if hasattr(self, "fw_path_var") else "",
             "auto_apply": self.settings.get("auto_apply", True),
+            "auto_protect_bb": bool(self.auto_protect_bb_var.get()) if hasattr(self, "auto_protect_bb_var") else False,
             "flash_count": int(self.flash_count_var.get() if hasattr(self, "flash_count_var") else 0),
             "theme": getattr(self, "theme", "light"),
         })
@@ -1945,6 +2053,8 @@ class App(tk.Tk):
         widget = self.focus_get()
         if isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
             return  # звичайна поведінка пробілу всередині тексту
+        if self.prog_running:
+            return "break"
         # Запускаємо прошивку STM32 (аналог натискання кнопки)
         self._flash_stm32()
         return "break"
@@ -1967,9 +2077,14 @@ class App(tk.Tk):
 
     def _poll_events(self):
         """Poll events from worker thread"""
+        # Обмежуємо пачку за один tick — інакше шквал prog_log/RX під час flash
+        # блокує Tk mainloop і виглядає як «зависання».
+        max_events = 80
+        processed = 0
         try:
-            while True:
+            while processed < max_events:
                 kind, payload = self.event_q.get_nowait()
+                processed += 1
                 
                 if kind == "rx":
                     line = payload.rstrip("\n\r")
@@ -2027,8 +2142,7 @@ class App(tk.Tk):
                         if conn_args:
                             fw_path = self.fw_path_var.get().strip()
                             if fw_path and os.path.isfile(fw_path):
-                                self._send_safe_before_flash()
-                                time.sleep(0.003)
+                                # UART уже на паузі з початку ланцюжка — Safe пропускаємо.
                                 args_step3 = conn_args + ["-w", fw_path, "0x08000000", "-v", "-rst"]
                                 self._run_programmer_cli(args_step3, purpose="Reflash step3: Прошивання STM32", ignore_busy=True)
                                 continue
@@ -2055,12 +2169,24 @@ class App(tk.Tk):
                                     tag="status",
                                 )
                             if purpose == "Reflash step3: Прошивання STM32":
-                                self.prog_status_var.set("Reflash завершено: захист знято, flash очищено, прошивку записано.")
+                                self.prog_status_var.set("Reflash: прошивку записано, далі захист BB..." if self.auto_protect_bb_var.get() else "Reflash завершено: захист знято, flash очищено, прошивку записано.")
+                                self._erase_chain_active = False
+                                self._reflash_chain_active = False
                             else:
                                 self.prog_status_var.set(
-                                    "Прошивання завершено. З'єднання з програматором закрито."
+                                    "Прошивання завершено, встановлюється захист BB..."
+                                    if self.auto_protect_bb_var.get()
+                                    else "Прошивання завершено. З'єднання з програматором закрито."
                                 )
+                            # Якщо галочка увімкнена — наступний крок RDP=0xBB, Reload після нього.
+                            if self._start_auto_bb_after_flash():
+                                continue
                             # Через 100мс після завершення прошивки надіслати Reload у UART
+                            self.after(100, self._send_reload_after_flash)
+                        elif purpose == "Авто захист BB після прошивки":
+                            self.protection_level_var.set("Рівень: 1")
+                            self.rdp_level_var.set("1 (захист читання)")
+                            self.prog_status_var.set("Прошивання + захист BB (RDP=0xBB) завершено.")
                             self.after(100, self._send_reload_after_flash)
                         elif purpose == "Erase step2: mass erase":
                             if self._reflash_chain_active:
@@ -2071,7 +2197,14 @@ class App(tk.Tk):
                         else:
                             self.prog_status_var.set("Операція завершена успішно.")
                     else:
-                        self.prog_status_var.set(f"Операція завершена з помилкою (код {code}).")
+                        if purpose == "Авто захист BB після прошивки":
+                            self.prog_status_var.set(
+                                f"Прошивку записано, але авто-захист BB завершився з помилкою (код {code})."
+                            )
+                            # Reload все одно — прошивка вже на платі
+                            self.after(100, self._send_reload_after_flash)
+                        else:
+                            self.prog_status_var.set(f"Операція завершена з помилкою (код {code}).")
                     if purpose in ("Erase step1: RDP=0", "Erase step2: mass erase", "Reflash step3: Прошивання STM32"):
                         # ланцюжок завершено (успішно або з помилкою)
                         if purpose in ("Erase step2: mass erase", "Reflash step3: Прошивання STM32") or code != 0:
@@ -2083,6 +2216,10 @@ class App(tk.Tk):
                     self.btn_reflash.configure(state="normal")
                     self.btn_read_info.configure(state="normal")
                     self.btn_apply_rdp.configure(state="normal")
+                    if hasattr(self, "chk_auto_protect_bb"):
+                        self.chk_auto_protect_bb.configure(state="normal")
+                    # Повернути UART після повного завершення (не між кроками ланцюжка)
+                    self._resume_uart_after_programmer()
 
                 elif kind == "prog_protection":
                     # payload тут – це вже НОМЕР рівня (\"0\", \"1\" або \"2\")
