@@ -9,7 +9,6 @@ venv/
 # PyInstaller / build artifacts
 build/
 dist/
-*.exe
 *.spec.bak
 
 # Local runtime settings
@@ -24,3 +23,7 @@ Thumbs.db
 
 # WSL / Linux local venv copies
 .venv-linux/
+
+# Keep published binaries in downloads/
+!downloads/
+!downloads/**
