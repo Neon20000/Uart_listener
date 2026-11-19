@@ -1,32 +1,42 @@
-﻿# Швидка Linux-збірка через WSL (без Docker).
-# Запуск з кореня проекту:
-#   .\build_linux.ps1
+﻿# =============================================================================
+# Linux RELEASE build — always Ubuntu 22.04 via Docker
+# =============================================================================
+# Base image is pinned in Dockerfile.linux:  FROM ubuntu:22.04
+# Do NOT rebuild the published binary inside plain WSL Ubuntu (often too new).
+# That caused:  GLIBC_2.42 not found  on normal Linux desktops.
+#
+# Requires: Docker Desktop running
+# Usage:    .\build_linux.ps1
+# =============================================================================
 $ErrorActionPreference = "Stop"
 
-function ConvertTo-WslPath([string]$WinPath) {
-    $full = (Resolve-Path -LiteralPath $WinPath).Path
-    $full = $full -replace '\\', '/'
-    if ($full -match '^([A-Za-z]):(.*)$') {
-        return "/mnt/$($Matches[1].ToLower())$($Matches[2])"
-    }
-    throw "Cannot convert path to WSL: $WinPath"
-}
-
-$distroCheck = @(wsl -l -q 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if (-not $distroCheck) {
-    Write-Host "Немає WSL-дистрибутива. Встанови:"
-    Write-Host "  wsl --install -d Ubuntu"
-    Write-Host "Після встановлення відкрий Ubuntu один раз, потім знову цей скрипт."
+$dockerfile = Join-Path $PSScriptRoot "Dockerfile.linux"
+if (-not (Test-Path -LiteralPath $dockerfile)) {
+    Write-Error "Missing Dockerfile.linux (must pin ubuntu:22.04)."
     exit 1
 }
 
-$wslScript = ConvertTo-WslPath ".\build_linux_wsl.sh"
-Write-Host "WSL build (Ubuntu / root)..."
-Write-Host "Script: $wslScript"
+$fromLine = Get-Content -LiteralPath $dockerfile | Where-Object { $_ -match '^\s*FROM\s+' } | Select-Object -First 1
+if ($fromLine -notmatch 'ubuntu:22\.04') {
+    Write-Error "Dockerfile.linux must use FROM ubuntu:22.04 (found: $fromLine). Refusing to build."
+    exit 1
+}
 
-# CRLF -> LF, потім запуск. Аргументи через -- щоб шляхи не з'їлись.
-wsl -d Ubuntu -u root -- bash -lc "sed -i 's/\r$//' '$wslScript' && bash '$wslScript'"
+docker version | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Docker недоступний. Запусти Docker Desktop і повтори."
+    exit 1
+}
+
+Write-Host "Building Linux binary on ubuntu:22.04 (pinned for glibc compatibility)..."
+docker build -f Dockerfile.linux -t uartlistener-linux-build .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Get-Item .\downloads\UartListener_V2_Linux | Format-List Name, Length, LastWriteTime
-Write-Host "Готово."
+docker rm -f uartlistener-linux-extract 2>$null | Out-Null
+docker create --name uartlistener-linux-extract uartlistener-linux-build | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "downloads") | Out-Null
+docker cp uartlistener-linux-extract:/src/dist/UartListener_V2_Linux (Join-Path $PSScriptRoot "downloads\UartListener_V2_Linux")
+docker rm uartlistener-linux-extract | Out-Null
+
+Get-Item (Join-Path $PSScriptRoot "downloads\UartListener_V2_Linux") | Format-List Name, Length, LastWriteTime
+Write-Host "Готово. Релізний бінарник: downloads/UartListener_V2_Linux (Ubuntu 22.04 / glibc 2.35)."
