@@ -1,15 +1,11 @@
 # =============================================================================
-# Linux release build — PINNED BASE IMAGE
+# Linux release build — PINNED: ubuntu:22.04 (glibc 2.35)
 # =============================================================================
-# MUST stay on ubuntu:22.04 (glibc 2.35).
-# Do NOT switch to newer Ubuntu/WSL images (24.04, 25.x, rolling, etc.):
-#   newer Tcl/Tk libs may require GLIBC_2.42+ and the binary will fail on
-#   typical user machines with:  version `GLIBC_2.xx' not found
+# Do NOT change the base image to a newer Ubuntu. Newer glibc/Tcl breaks
+# the binary on typical desktops (GLIBC_2.xx not found).
 #
-# Build (from repo root, Windows + Docker Desktop):
+# Build from Windows with Docker Desktop:
 #   .\build_linux.ps1
-# Or:
-#   docker build -f Dockerfile.linux -t uartlistener-linux-build .
 # =============================================================================
 
 FROM ubuntu:22.04

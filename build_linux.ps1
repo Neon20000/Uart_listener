@@ -1,12 +1,7 @@
 ﻿# =============================================================================
-# Linux RELEASE build — always Ubuntu 22.04 via Docker
+# Linux RELEASE build via Docker — ubuntu:22.04 only
 # =============================================================================
-# Base image is pinned in Dockerfile.linux:  FROM ubuntu:22.04
-# Do NOT rebuild the published binary inside plain WSL Ubuntu (often too new).
-# That caused:  GLIBC_2.42 not found  on normal Linux desktops.
-#
-# Requires: Docker Desktop running
-# Usage:    .\build_linux.ps1
+# Requires Docker Desktop. Usage:  .\build_linux.ps1
 # =============================================================================
 $ErrorActionPreference = "Stop"
 
@@ -28,7 +23,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "Building Linux binary on ubuntu:22.04 (pinned for glibc compatibility)..."
+Write-Host "Building Linux binary on ubuntu:22.04..."
 docker build -f Dockerfile.linux -t uartlistener-linux-build .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -39,4 +34,4 @@ docker cp uartlistener-linux-extract:/src/dist/UartListener_V2_Linux (Join-Path 
 docker rm uartlistener-linux-extract | Out-Null
 
 Get-Item (Join-Path $PSScriptRoot "downloads\UartListener_V2_Linux") | Format-List Name, Length, LastWriteTime
-Write-Host "Готово. Релізний бінарник: downloads/UartListener_V2_Linux (Ubuntu 22.04 / glibc 2.35)."
+Write-Host "Готово: downloads/UartListener_V2_Linux"

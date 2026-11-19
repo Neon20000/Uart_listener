@@ -21,8 +21,9 @@ uart_listener_settings.json
 Thumbs.db
 .DS_Store
 
-# WSL / Linux local venv copies
+# Local Linux build leftovers
 .venv-linux/
+.venv-linux-build/
 
 # Keep published binaries in downloads/
 !downloads/
